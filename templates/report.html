@@ -182,6 +182,64 @@
   </table>
   {% endif %}
 
+  {% if choke_summary and choke_summary.choke_points %}
+  <h2>Choke-Point Remediation Plan</h2>
+  <p style="color:#14b8a6;margin-bottom:12px">{{ choke_summary.summary }}</p>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Severity</th><th>Finding</th><th>Criticality</th><th>Paths Broken</th><th>Cumulative Reduction</th></tr>
+    </thead>
+    <tbody>
+    {% for cp in choke_summary.choke_points %}
+    <tr>
+      <td>{{ loop.index }}</td>
+      <td>{{ cp.severity }}</td>
+      <td>{{ cp.title }}</td>
+      <td>{{ cp.criticality }}</td>
+      <td>{{ cp.paths_broken }}</td>
+      <td>{{ cp.cumulative_reduction_pct }}%</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if policy_summary %}
+  <h2>Policy &amp; SLA Gate ({{ policy_summary.policy }})</h2>
+  <p style="margin-bottom:12px;color:{{ '#22c55e' if policy_summary.passed else '#ef4444' }}">
+    Status: <strong>{{ 'PASSED' if policy_summary.passed else 'FAILED' }}</strong>
+    ({{ policy_summary.violations|length }} violation(s), {{ policy_summary.warnings|length }} SLA warning(s))
+  </p>
+  {% if policy_summary.violations %}
+  <ul style="margin-left:18px;margin-bottom:16px;color:#fca5a5">
+    {% for v in policy_summary.violations %}
+    <li>{{ v.message }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% endif %}
+
+  {% if diff_summary %}
+  <h2>Scan Delta (vs Scan #{{ diff_summary.prev_scan_id }})</h2>
+  <p style="color:#94a3b8;margin-bottom:16px">
+    New: <strong style="color:#22c55e">+{{ diff_summary.new|length }}</strong> &bull;
+    Resolved: <strong style="color:#ef4444">-{{ diff_summary.resolved|length }}</strong> &bull;
+    Unchanged: {{ diff_summary.unchanged_count }}
+  </p>
+  {% endif %}
+
+  {% if screenshots %}
+  <h2>Captured Screenshots</h2>
+  <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin-bottom:24px">
+    {% for s in screenshots[:12] %}
+    <div style="background:#13161e;border:1px solid #1e2535;border-radius:8px;padding:10px">
+      <div style="font-size:10px;color:#7a8499;margin-bottom:6px;word-break:break-all">{{ s.url }}</div>
+      <img src="{{ s.path }}" alt="Screenshot" style="width:100%;border-radius:4px;border:1px solid #1e2535"/>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
   <div class="footer">
     Aarchai &bull; Automated Recon Framework &bull; Kali Linux &bull; Scan #{{ scan_id }}
   </div>

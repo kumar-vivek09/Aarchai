@@ -223,6 +223,7 @@
   <div class="live-dot" id="ldot"></div>
   <span class="ws-status" id="ws-status">connecting...</span>
   <div class="header-actions">
+    <button class="btn btn-ghost" id="btn-auth" onclick="promptAuthToken()">&#x1F511; API Key</button>
     <button class="btn btn-ghost" onclick="loadScans()">&#x21BB;</button>
     <button class="btn btn-ghost" onclick="toggleScanForm()">&#x2795; Scan</button>
   </div>
@@ -235,6 +236,12 @@
   <div class="sidebar-section" id="scan-form" style="display:none">
     <div class="section-label">New Scan</div>
     <input class="inp" id="inp-target" placeholder="example.com / 192.168.1.1 / 10.0.0.0/24"/>
+    <input class="inp" id="inp-org"    placeholder="Organization / workspace (optional)"/>
+    <select class="inp" id="inp-profile">
+      <option value="standard">Profile: Standard</option>
+      <option value="stealth">Profile: Stealth</option>
+      <option value="aggressive">Profile: Aggressive</option>
+    </select>
     <input class="inp" id="inp-stages" value="all" placeholder="all / 1,2,3b,4b,5,6,7"/>
     <input class="inp" id="inp-exclude" placeholder="Exclude: internal.example.com (optional)"/>
     <input class="inp" id="inp-auth"    placeholder="Auth profile name (optional)"/>
@@ -243,6 +250,14 @@
       <label class="chk"><input type="checkbox" id="chk-nop"/> Skip passive</label>
     </div>
     <button class="btn btn-primary" style="width:100%" onclick="startScan()">&#x25B6; Start Scan</button>
+  </div>
+
+  <!-- Organization switcher -->
+  <div class="sidebar-section" style="padding:10px 16px">
+    <div class="section-label">Workspace / Org</div>
+    <select class="inp" id="org-select" style="margin-bottom:0" onchange="selectOrg(this.value)">
+      <option value="">All Workspaces</option>
+    </select>
   </div>
 
   <!-- Scan list -->
@@ -285,7 +300,28 @@ const SEV_ORDER = ["critical","high","medium","low","info","unknown"];
 
 // ═══════════════════════ UTILS ═══════════════════════
 const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-const api = (path, opts={}) => fetch(path, {headers:{"Content-Type":"application/json"},...opts}).then(r=>r.json());
+const api = (path, opts={}) => {
+  const token = sessionStorage.getItem("aarchai_token") || "";
+  const headers = {"Content-Type":"application/json", ...(opts.headers||{})};
+  if(token) headers["Authorization"] = `Bearer ${token}`;
+  return fetch(path, {...opts, headers}).then(r=>r.json());
+};
+async function promptAuthToken(){
+  const key = prompt("Enter Aarchai API Key (or leave blank to sign out):");
+  if(key === null) return;
+  if(!key.trim()){ sessionStorage.removeItem("aarchai_token"); alert("Signed out."); return; }
+  const res = await fetch("/api/auth/token", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({api_key: key.trim()})
+  }).then(r=>r.json());
+  if(res.access_token){
+    sessionStorage.setItem("aarchai_token", res.access_token);
+    alert(`Authenticated as role: ${res.role}`);
+    loadOrgs(); loadScans();
+  } else {
+    alert(res.detail || "Invalid API key");
+  }
+}
 const sevColor = s => ({"critical":"var(--critical)","high":"var(--high)","medium":"var(--medium)","low":"var(--low)","info":"var(--info)"})[s] || "var(--muted)";
 
 // ═══════════════════════ SCAN FORM ═══════════════════
@@ -306,6 +342,8 @@ async function startScan(){
     no_passive: document.getElementById("chk-nop").checked,
     scope_excludes: excludes,
     auth: auth || null,
+    org_name: document.getElementById("inp-org").value.trim() || null,
+    profile: document.getElementById("inp-profile").value || "standard",
   };
   const res = await api("/api/scan", {method:"POST", body:JSON.stringify(body)});
   if(res.scan_id){
@@ -340,6 +378,7 @@ async function selectScan(scanId, target){
   activeScanId = scanId;
   allFindings  = [];
   stageStatus  = {};
+  graphLoaded  = false;
   if(ws) ws.close();
 
   const findings = await api(`/api/scan/${scanId}/findings?include_suppressed=true`);
@@ -414,7 +453,11 @@ function renderScanView(scanId, target){
     </div>
     <div class="tab-bar">
       <button class="tab active" onclick="switchTab('findings',this)">Findings</button>
+      <button class="tab"        onclick="switchTab('choke',this)">&#x1F3AF; Choke Points</button>
+      <button class="tab"        onclick="switchTab('remediation',this)">&#x1F6E0; Remediation</button>
+      <button class="tab"        onclick="switchTab('drift',this)">&#x1F4C8; Drift &amp; Diff</button>
       <button class="tab"        onclick="switchTab('graph',this)">&#x1F578; Attack Graph</button>
+      <button class="tab"        onclick="switchTab('copilot',this)">&#x1F916; Copilot</button>
       <button class="tab"        onclick="switchTab('attacker',this)">&#x1F480; Red Team</button>
       <button class="tab"        onclick="switchTab('live',this)">Live Log</button>
       <button class="tab"        onclick="switchTab('reports',this)">Reports</button>
@@ -437,6 +480,31 @@ function renderScanView(scanId, target){
         </div>
         <div id="findings-list"></div>
       </div>
+      <!-- CHOKE POINTS TAB -->
+      <div id="tab-choke" style="display:none">
+        <div id="choke-content"><div class="empty"><div class="empty-txt">Loading choke-point remediation plan...</div></div></div>
+      </div>
+      <!-- REMEDIATION TAB -->
+      <div id="tab-remediation" style="display:none">
+        <div id="remediation-content"><div class="empty"><div class="empty-txt">Loading strict remediation playbooks...</div></div></div>
+      </div>
+      <!-- DRIFT & DIFF TAB -->
+      <div id="tab-drift" style="display:none">
+        <div id="drift-content"><div class="empty"><div class="empty-txt">Loading surface drift &amp; scan diff...</div></div></div>
+      </div>
+      <!-- COPILOT TAB -->
+      <div id="tab-copilot" style="display:none">
+        <div class="filter-bar">
+          <input class="search" id="copilot-q" placeholder="Ask about choke points, attack paths, or changes since last scan..." onkeydown="if(event.key==='Enter')askCopilot()"/>
+          <button class="btn btn-primary" onclick="askCopilot()">Ask Copilot</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+          <button class="btn btn-ghost btn-sm" onclick="quickAsk('Which top fixes break the most attack paths?')">Top Choke Points</button>
+          <button class="btn btn-ghost btn-sm" onclick="quickAsk('What changed since the previous scan?')">Scan Diff</button>
+          <button class="btn btn-ghost btn-sm" onclick="quickAsk('Summarize all attack paths')">Attack Paths</button>
+        </div>
+        <div id="copilot-answer" class="attacker-box" style="border-color:rgba(59,130,246,.25);background:rgba(59,130,246,.04);color:var(--text);display:none"></div>
+      </div>
       <!-- GRAPH TAB -->
       <div id="tab-graph" style="display:none;position:relative;height:calc(100vh - 260px)">
         <svg id="graph-svg"></svg>
@@ -458,6 +526,7 @@ function renderScanView(scanId, target){
           <a href="/api/scan/${scanId}/report?fmt=pdf"      target="_blank" class="btn btn-ghost" style="text-align:center;text-decoration:none;padding:12px">&#128196; PDF Report</a>
           <a href="/api/scan/${scanId}/report?fmt=json"     target="_blank" class="btn btn-ghost" style="text-align:center;text-decoration:none;padding:12px">&#128230; JSON Export</a>
           <a href="/api/scan/${scanId}/report?fmt=csv"      target="_blank" class="btn btn-ghost" style="text-align:center;text-decoration:none;padding:12px">&#128200; CSV Export</a>
+          <a href="/api/scan/${scanId}/report?fmt=sarif"    target="_blank" class="btn btn-ghost" style="text-align:center;text-decoration:none;padding:12px">&#128737; SARIF 2.1.0 Export</a>
           <a href="/api/scan/${scanId}/report?fmt=attacker" target="_blank" class="btn btn-ghost" style="text-align:center;text-decoration:none;padding:12px;border-color:rgba(239,68,68,.3);color:var(--red)">&#128480; Red Team Report</a>
         </div>
       </div>
@@ -596,13 +665,17 @@ function openDP(id){
       (f.exploit_links||[]).forEach(l=>{ ex+=`<div><a href="${l}" target="_blank" style="color:var(--orange)">${l}</a></div>`; });
       ex+='</div></div>'; return ex;
     })():""}
+    ${f.evidence_bundle?`<div class="dp-section"><div class="dp-slabel">Verified PoC Evidence</div><div class="exploit-box" style="border-color:rgba(20,184,166,.3);color:var(--teal)"><div><b>${esc(f.evidence_bundle.summary||"Verified")}</b> (HTTP ${f.evidence_bundle.status_code||""})</div><div style="margin-top:6px;font-family:'JetBrains Mono',monospace;font-size:10px;word-break:break-all">${esc(f.evidence_bundle.curl_command||"")}</div></div></div>`:""}
     <div class="dp-section">
-      <div class="dp-slabel">Triage Actions</div>
+      <div class="dp-slabel">Actions</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button class="btn btn-ghost btn-sm" onclick="triageDP(${f.id},'confirmed')">&#x2713; Confirm</button>
         <button class="btn btn-danger btn-sm" onclick="triageDP(${f.id},'false_positive')">&#x2715; False Positive</button>
         <button class="btn btn-ghost btn-sm" onclick="triageDP(${f.id},'accepted_risk')">&#x26A0; Accept Risk</button>
+        <button class="btn btn-primary btn-sm" onclick="reverifyDP(${f.id})">&#x21BB; Re-Verify Fix</button>
+        <button class="btn btn-ghost btn-sm" onclick="previewTicket(${f.id})">&#x1F3AB; Ticket</button>
       </div>
+      <div id="dp-action-out" style="margin-top:8px;font-size:11px;color:var(--muted);white-space:pre-wrap"></div>
     </div>`;
   document.getElementById("detail-panel").classList.add("open");
   document.getElementById("overlay").classList.add("open");
@@ -624,7 +697,7 @@ function row(k,v){
 
 // ═══════════════════════ TABS ════════════════════════
 function switchTab(name, btn){
-  ["findings","graph","attacker","live","reports"].forEach(t=>{
+  ["findings","choke","remediation","drift","graph","copilot","attacker","live","reports"].forEach(t=>{
     const el=document.getElementById("tab-"+t);
     if(el) el.style.display = t===name?"":"none";
   });
@@ -632,8 +705,99 @@ function switchTab(name, btn){
   btn.classList.add("active");
   activeTab = name;
 
-  if(name==="graph")    loadGraph();
-  if(name==="attacker") loadAttacker();
+  if(name==="choke")       loadChokePoints();
+  if(name==="remediation") loadRemediationPlan();
+  if(name==="drift")       loadDriftAndDiff();
+  if(name==="graph")       loadGraph();
+  if(name==="attacker")    loadAttacker();
+}
+
+async function loadRemediationPlan(){
+  const el = document.getElementById("remediation-content");
+  if(!el) return;
+  const plan = await api(`/api/scan/${activeScanId}/remediation`);
+  const items = plan.items || [];
+  el.innerHTML = items.length ? items.map((it, idx)=>`
+    <div class="finding" data-sev="${it.severity||'info'}">
+      <div class="f-row">
+        <span class="sev-chip sc-${it.severity||'info'}">#${idx+1} ${it.severity}</span>
+        <span class="f-title">${esc(it.title)}</span>
+        <span class="tool-tag">Risk ${it.business_risk_score} (${it.criticality})</span>
+      </div>
+      <div class="f-meta"><span>Target: ${esc(it.target)}</span>${(it.cve_ids||[]).length?`<span>${it.cve_ids.join(', ')}</span>`:''}</div>
+      <div class="rem-box" style="margin-top:8px">
+        ${(it.strict_steps||[]).map((s,i)=>`<div>${i+1}. ${esc(s)}</div>`).join("")}
+        <div style="margin-top:6px;color:var(--teal);font-family:'JetBrains Mono',monospace;font-size:10.5px">Verify: ${esc(it.verification_cmd||"")}</div>
+      </div>
+    </div>`).join("") : '<div class="empty"><div class="empty-txt">No active findings requiring remediation</div></div>';
+}
+
+async function reverifyDP(id){
+  const out = document.getElementById("dp-action-out");
+  if(out) out.textContent = "Re-verifying...";
+  const res = await api(`/api/scan/${activeScanId}/findings/${id}/reverify`, {method:"POST"});
+  if(out) out.textContent = `Re-verify result: ${res.status || JSON.stringify(res)}`;
+  allFindings = await api(`/api/scan/${activeScanId}/findings?include_suppressed=true`);
+  renderFindings(); updateStats();
+}
+
+async function previewTicket(id){
+  const out = document.getElementById("dp-action-out");
+  const res = await api(`/api/scan/${activeScanId}/findings/${id}/ticket`, {method:"POST", body:JSON.stringify({provider:"preview"})});
+  if(out) out.textContent = `${res.title}\n\n${res.body}`;
+}
+
+async function loadChokePoints(){
+  const el = document.getElementById("choke-content");
+  if(!el) return;
+  const data = await api(`/api/scan/${activeScanId}/choke-points`);
+  const cps = data.choke_points || [];
+  el.innerHTML = `<div style="margin-bottom:12px;font-size:13px;color:var(--teal)"><b>${esc(data.summary||"")}</b></div>` +
+    (cps.length ? cps.map((c,i)=>`
+      <div class="finding" data-sev="${c.severity||'info'}" onclick="openDP(${c.finding_id})">
+        <div class="f-row">
+          <span class="sev-chip sc-${c.severity||'info'}">#${i+1} ${c.severity}</span>
+          <span class="f-title">${esc(c.title)}</span>
+          <span class="tool-tag">${c.cumulative_reduction_pct}% cumulative</span>
+        </div>
+        <div class="f-meta">
+          <span>Breaks ${c.paths_broken} path(s)</span>
+          <span>Criticality: ${c.criticality}</span>
+          <span>Business Risk: ${c.business_risk_score}</span>
+        </div>
+      </div>`).join("") : '<div class="empty"><div class="empty-txt">No choke points identified</div></div>');
+}
+
+async function loadDriftAndDiff(){
+  const el = document.getElementById("drift-content");
+  if(!el) return;
+  const [drift, diff] = await Promise.all([
+    api(`/api/scan/${activeScanId}/drift`),
+    api(`/api/scan/${activeScanId}/diff`),
+  ]);
+  el.innerHTML = `
+    <div class="attacker-meta">
+      <div class="att-stat"><div class="att-num" style="color:var(--green)">+${(diff.new||[]).length}</div><div class="att-lbl">New Findings</div></div>
+      <div class="att-stat"><div class="att-num" style="color:var(--blue)">-${(diff.resolved||[]).length}</div><div class="att-lbl">Resolved</div></div>
+      <div class="att-stat"><div class="att-num" style="color:var(--amber)">+${(drift.new_subdomains||[]).length}</div><div class="att-lbl">New Subdomains</div></div>
+      <div class="att-stat"><div class="att-num" style="color:var(--purple)">+${(drift.new_urls_or_apis||[]).length}</div><div class="att-lbl">Shadow APIs/URLs</div></div>
+    </div>
+    <div class="attacker-box" style="border-color:var(--border);background:var(--card);color:var(--text)">${esc(JSON.stringify({drift, diff_prev_scan: diff.prev_scan_id}, null, 2))}</div>`;
+}
+
+function quickAsk(q){
+  const inp = document.getElementById("copilot-q");
+  if(inp){ inp.value = q; askCopilot(); }
+}
+
+async function askCopilot(){
+  const q = document.getElementById("copilot-q")?.value.trim();
+  const box = document.getElementById("copilot-answer");
+  if(!q || !box) return;
+  box.style.display = "";
+  box.textContent = "Thinking...";
+  const res = await api(`/api/scan/${activeScanId}/ask`, {method:"POST", body:JSON.stringify({question:q})});
+  box.textContent = res.answer || res.detail || "No response";
 }
 
 function appendLog(level, msg, ts){
@@ -757,9 +921,48 @@ async function loadAttacker(){
                 : '<div class="empty"><div class="empty-ico">&#x1F916;</div><div class="empty-txt">Set LLM_PROVIDER=ollama in .env and run with stage 7 to get AI red team analysis</div></div>'}`;
 }
 
+// ═══════════════════════ ORGANIZATIONS ═══════════════
+async function loadOrgs(){
+  try{
+    const orgs = await api("/api/orgs");
+    const sel = document.getElementById("org-select");
+    if(!sel || !Array.isArray(orgs)) return;
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">All Workspaces</option>' +
+      orgs.map(o=>`<option value="${o.id}">${esc(o.name)} (${o.target_count})</option>`).join("");
+    sel.value = cur;
+  }catch(e){}
+}
+
+async function selectOrg(orgId){
+  if(!orgId) return;
+  const s = await api(`/api/orgs/${orgId}/summary`);
+  if(s.error) return;
+  const sc = s.severity_counts || {};
+  document.getElementById("main-panel").innerHTML = `
+    <div class="scan-hdr">
+      <div class="scan-hdr-top">
+        <div class="scan-target">&#127970; Organization: ${esc(s.name)}</div>
+        <span style="font-size:11px;color:var(--muted)">${s.scan_count} scan(s) | ${s.active_findings} active findings</span>
+      </div>
+    </div>
+    <div class="stats-bar">
+      ${["critical","high","medium","low","info"].map(k=>`
+      <div class="stat-cell">
+        <div class="stat-n" style="color:var(--${k})">${sc[k]||0}</div>
+        <div class="stat-l">${k}</div>
+      </div>`).join("")}
+    </div>
+    <div class="content-pane">
+      <div class="section-label">Targets in Workspace</div>
+      ${(s.targets||[]).map(t=>`<div class="finding" data-sev="info"><div class="f-row"><span class="f-title">${esc(t)}</span></div></div>`).join("") || '<div class="empty"><div class="empty-txt">No targets yet</div></div>'}
+    </div>`;
+}
+
 // ═══════════════════════ INIT ════════════════════════
+loadOrgs();
 loadScans();
-setInterval(loadScans, 20000);
+setInterval(()=>{ loadScans(); loadOrgs(); }, 20000);
 
 // Global WS test
 const _ws2 = new WebSocket(`${location.protocol==="https:"?"wss":"ws"}://${location.host}/ws/global`);

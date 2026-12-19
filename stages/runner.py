@@ -24,6 +24,7 @@ STAGE_MAP = {
     "11": "stages.stage11_network",
     "12": "stages.stage12_ad",
     "13": "stages.stage13_advanced",
+    "15": "stages.stage15_container",
     "14": "stages.stage14_correlation",
     "7":  "stages.stage7_attacker",
     "6":  "stages.stage6_report",
@@ -41,6 +42,7 @@ STAGE_MAP = {
     "network":     "stages.stage11_network",
     "ad":          "stages.stage12_ad",
     "advanced":    "stages.stage13_advanced",
+    "container":   "stages.stage15_container",
     "correlation": "stages.stage14_correlation",
     "attacker":    "stages.stage7_attacker",
     "report":      "stages.stage6_report",
@@ -53,7 +55,7 @@ STAGE_LABELS = {
     "3": "Web Scan", "3b": "Fingerprinting", "4": "Vulnerability Scan",
     "4b": "Secret Detection", "5": "Intelligence", "8": "OSINT", 
     "9": "Cloud Discovery", "10": "API Security", "11": "Network Topology", 
-    "12": "AD/Kerberos", "13": "Advanced Tests", "14": "Correlation Engine",
+    "12": "AD/Kerberos", "13": "Advanced Tests", "15": "Container & IaC", "14": "Correlation Engine",
     "7": "Red Team AI", "6": "Report Generation"
 }
 
@@ -65,13 +67,23 @@ def resolve_stages(stages_arg: str) -> list[str]:
 
 
 def run_pipeline(target, scan_id, session, jm, stages_arg, output_dir,
-                 fast, no_passive, scope=None, auth=None):
+                 fast, no_passive, scope=None, auth=None, ad_domain=None,
+                 resume=False, verify=False):
+    import inspect
+    from core.db import Scan
     from utils.confidence import apply_suppression_rules
     load_plugins()
 
     stages = resolve_stages(stages_arg)
     if no_passive and "1" in stages:
         stages.remove("1")
+
+    completed_stages: set[str] = set()
+    if resume:
+        sc = session.get(Scan, scan_id)
+        if sc and sc.stages_run:
+            completed_stages = set(sc.stages_run)
+            jm.log_info(f"Resuming scan #{scan_id} — skipping completed stages: {sorted(completed_stages)}")
 
     out_path = Path(output_dir) / f"scan_{scan_id}"
     out_path.mkdir(parents=True, exist_ok=True)
@@ -98,13 +110,31 @@ def run_pipeline(target, scan_id, session, jm, stages_arg, output_dir,
             continue
 
         label = STAGE_LABELS.get(stage_num, mod_name.split(".")[-1])
+        if resume and label in completed_stages:
+            jm.log_info(f"Skipping already completed stage: {label}")
+            continue
+        if stage_num in ("14", "correlation"):
+            try:
+                from utils.hypothesis_engine import run_hypothesis_loop
+                run_hypothesis_loop(target, scan_id, session, jm=jm, out_dir=out_path, scope=scope)
+            except Exception as exc:
+                jm.log_warn(f"Hypothesis loop skipped: {exc}")
+
         console.print(Rule(f"[bold cyan]{label}[/]", style="dim"))
 
         try:
+            kwargs = dict(fast=fast, out_dir=out_path, auth=auth, scope=scope)
+            if "ad_domain" in inspect.signature(mod.run).parameters:
+                kwargs["ad_domain"] = ad_domain
             findings, assets = mod.run(
-                target, scan_id, session, jm,
-                fast=fast, out_dir=out_path, auth=auth, scope=scope
+                target, scan_id, session, jm, **kwargs
             )
+            if scope:
+                assets = scope.filter_assets(assets)
+                findings = [
+                    f for f in findings
+                    if not getattr(f, "host", None) or scope.is_in_scope(f.host)
+                ]
             # Confidence scoring
             from utils.confidence import score as conf_score
             for f in findings:
@@ -123,34 +153,81 @@ def run_pipeline(target, scan_id, session, jm, stages_arg, output_dir,
             jm.log_error(f"Stage {label}: {exc}")
             import traceback; traceback.print_exc()
 
-    # Suppression
-    from core.db import Finding as DBFinding
+    # Suppression & Optional Active Verification
+    from core.db import Asset, Finding as DBFinding
     db_findings = session.query(DBFinding).filter(DBFinding.scan_id == scan_id).all()
+    if verify:
+        from utils.verifier import verify_findings
+        v_count = verify_findings(db_findings, jm=jm)
+        jm.log_ok(f"Active verification confirmed {v_count} finding(s)")
     apply_suppression_rules(db_findings, session)
     session.commit()
 
-    # Diff
+    # Re-query DB as single source of truth (reflects Stage 5 intel, Stage 14 correlation, and suppression)
+    active_findings = (
+        session.query(DBFinding)
+        .filter(DBFinding.scan_id == scan_id, DBFinding.is_suppressed == False)
+        .all()
+    )
+    db_assets = session.query(Asset).filter(Asset.scan_id == scan_id).all()
+
+    # Strict Remediation Plan (enriches empty/generic remediations + writes remediation_plan.json/.md)
+    try:
+        from utils.remediation_engine import generate_remediation_plan
+        generate_remediation_plan(active_findings, db_assets, out_dir=out_path, enrich_db=True)
+        session.commit()
+        jm.log_ok("Strict remediation plan generated")
+    except Exception as exc:
+        jm.log_warn(f"Remediation plan skipped: {exc}")
+    asset_dicts = [
+        {
+            "type": a.asset_type,
+            "value": a.value,
+            "port": a.port,
+            "protocol": a.protocol,
+            "service": a.service,
+            "banner": a.banner,
+            "screenshot_path": a.screenshot_path,
+            "tech_stack": a.tech_stack or [],
+            "source_tool": a.source_tool,
+        }
+        for a in db_assets
+    ]
+
+    # Diff & Surface Drift
     from diff_engine.snapshot import save_snapshot
     from diff_engine.diff import compute_diff_for_scan
-    save_snapshot(session, scan_id, all_findings)
-    compute_diff_for_scan(session, scan_id, jm)
+    from diff_engine.drift import compute_surface_drift
+    save_snapshot(session, scan_id, active_findings)
+    diff_summary = compute_diff_for_scan(session, scan_id, jm)
+    drift = compute_surface_drift(session, scan_id, out_dir=out_path)
+    if drift.get("has_drift"):
+        jm.log_warn(
+            f"Surface drift detected: +{len(drift['new_subdomains'])} subdomains, "
+            f"+{len(drift['new_open_ports'])} ports, +{len(drift['new_urls_or_apis'])} URLs/APIs"
+        )
 
-    _generate_outputs(scan_id, target, all_findings, all_assets, session, out_path, jm)
+    _generate_outputs(scan_id, target, active_findings, asset_dicts, session, out_path, jm, diff_summary=diff_summary)
 
     jm.update_status("done")
     console.print(Rule("[bold green]Scan Complete[/]", style="green"))
-    console.print(f"[green]Findings: {len(all_findings)} | Assets: {len(all_assets)}[/]")
+    console.print(f"[green]Findings: {len(active_findings)} | Assets: {len(asset_dicts)}[/]")
     console.print(f"[green]Reports:  {out_path}[/]")
 
 
 def _save_to_db(session, scan_id, findings, assets):
     from core.db import Asset, Finding as DBFinding
+    from utils.criticality import infer_asset_criticality
     for a in assets:
+        val = a.get("value", "")
+        atype = a.get("type", "")
         session.add(Asset(
-            scan_id=scan_id, asset_type=a.get("type",""), value=a.get("value",""),
+            scan_id=scan_id, asset_type=atype, value=val,
             port=a.get("port"), protocol=a.get("protocol"), service=a.get("service"),
             banner=a.get("banner"), screenshot_path=a.get("screenshot_path"),
-            tech_stack=a.get("tech_stack",[]), source_tool=a.get("source_tool",""),
+            tech_stack=a.get("tech_stack",[]),
+            criticality=a.get("criticality") or infer_asset_criticality(val, atype),
+            source_tool=a.get("source_tool",""),
         ))
     for f in findings:
         session.add(DBFinding(
@@ -165,13 +242,15 @@ def _save_to_db(session, scan_id, findings, assets):
     session.commit()
 
 
-def _generate_outputs(scan_id, target, findings, assets, session, out_path, jm):
+def _generate_outputs(scan_id, target, findings, assets, session, out_path, jm, diff_summary=None):
     from output.json_export    import export_json_csv
+    from output.sarif_export   import export_sarif
     from output.html_dashboard import generate_dashboard
     from output.pdf_report     import generate_pdf
     export_json_csv(findings, assets, scan_id, out_path);  jm.log_ok("JSON/CSV exported")
-    generate_dashboard(findings, assets, scan_id, target, out_path); jm.log_ok("HTML dashboard")
+    export_sarif(findings, scan_id, target, out_path);     jm.log_ok("SARIF exported")
+    generate_dashboard(findings, assets, scan_id, target, out_path, diff_summary=diff_summary); jm.log_ok("HTML dashboard")
     try:
-        generate_pdf(findings, assets, scan_id, target, out_path); jm.log_ok("PDF report")
+        generate_pdf(findings, assets, scan_id, target, out_path, diff_summary=diff_summary); jm.log_ok("PDF report")
     except Exception as e:
         jm.log_warn(f"PDF: {e}")

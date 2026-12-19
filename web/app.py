@@ -7,10 +7,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, BackgroundTasks
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, BackgroundTasks, Depends
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from web.auth import require_role
 
 app = FastAPI(title="Aarchai Web UI v2")
 
@@ -67,6 +68,8 @@ class ScanRequest(BaseModel):
     fast:       bool = False
     no_passive: bool = False
     auth:       Optional[str] = None
+    org_name:   Optional[str] = None
+    profile:    Optional[str] = None
     scope_includes: list[str] = []
     scope_excludes: list[str] = []
 
@@ -77,11 +80,19 @@ async def index():
 
 
 @app.post("/api/scan")
-async def start_scan(req: ScanRequest, background_tasks: BackgroundTasks):
-    from core.db import init_db, get_session, Target as TModel, Scan
+async def start_scan(req: ScanRequest, background_tasks: BackgroundTasks, _role: str = Depends(require_role("analyst"))):
+    from core.db import init_db, get_session, Organization, Target as TModel, Scan
     from core.target import parse_target
     from utils.scope import ScopeConfig
     from utils.auth import load_auth
+    from utils.profiles import get_profile
+
+    if req.profile:
+        prof = get_profile(req.profile)
+        if req.stages == "all":
+            req.stages = prof["default_stages"]
+        if not req.fast:
+            req.fast = prof["fast"]
 
     init_db()
     parsed = parse_target(req.target)
@@ -91,7 +102,16 @@ async def start_scan(req: ScanRequest, background_tasks: BackgroundTasks):
     if req.scope_includes or req.scope_excludes:
         scope = ScopeConfig(includes=req.scope_includes, excludes=req.scope_excludes)
 
-    db_target = TModel(input=req.target, target_type=parsed.type,
+    org_id = None
+    if req.org_name:
+        org = session.query(Organization).filter_by(name=req.org_name).first()
+        if not org:
+            org = Organization(name=req.org_name)
+            session.add(org)
+            session.commit()
+        org_id = org.id
+
+    db_target = TModel(input=req.target, target_type=parsed.type, org_id=org_id,
                        scope_config=scope.to_dict() if scope else None)
     session.add(db_target); session.commit()
 
@@ -100,25 +120,35 @@ async def start_scan(req: ScanRequest, background_tasks: BackgroundTasks):
     scan_id = scan_rec.id
 
     auth_profile = load_auth(req.auth)
-    background_tasks.add_task(_run_scan_bg, scan_id, parsed, req, session, scope, auth_profile)
+    session.close()
+    background_tasks.add_task(_run_scan_bg, scan_id, parsed, req, scope, auth_profile)
     return {"scan_id": scan_id, "status": "started", "target": req.target}
 
 
-async def _run_scan_bg(scan_id, parsed, req, session, scope, auth_profile):
+async def _run_scan_bg(scan_id, parsed, req, scope, auth_profile):
+    from config import OUTPUT_DIR
+    from core.db import get_session
     from stages.runner import run_pipeline
 
-    jm = WebJobManager(session, scan_id, str(scan_id))
+    def _exec():
+        bg_session = get_session()
+        jm = WebJobManager(bg_session, scan_id, str(scan_id))
+        try:
+            run_pipeline(parsed, scan_id, bg_session, jm,
+                         req.stages, OUTPUT_DIR, req.fast, req.no_passive,
+                         scope=scope, auth=auth_profile)
+        except Exception as exc:
+            jm.log_error(f"Background scan failed: {exc}")
+            jm.update_status("failed")
+        finally:
+            bg_session.close()
+
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(
-        None,
-        lambda: run_pipeline(parsed, scan_id, session, jm,
-                              req.stages, "./reports", req.fast, req.no_passive,
-                              scope=scope, auth=auth_profile)
-    )
+    await loop.run_in_executor(None, _exec)
 
 
 @app.get("/api/scans")
-async def list_scans():
+async def list_scans(_role: str = Depends(require_role("viewer"))):
     from core.db import get_session, Scan, Target
     session = get_session()
     rows = (session.query(Scan, Target)
@@ -139,7 +169,7 @@ async def list_scans():
 
 
 @app.get("/api/scan/{scan_id}/findings")
-async def get_findings(scan_id: int, include_suppressed: bool = False):
+async def get_findings(scan_id: int, include_suppressed: bool = False, _role: str = Depends(require_role("viewer"))):
     from core.db import get_session, Finding
     session = get_session()
     q = session.query(Finding).filter(Finding.scan_id == scan_id)
@@ -152,10 +182,11 @@ async def get_findings(scan_id: int, include_suppressed: bool = False):
 
 
 @app.get("/api/scan/{scan_id}/report")
-async def get_report(scan_id: int, fmt: str = "html"):
-    path = Path(f"./reports/scan_{scan_id}")
+async def get_report(scan_id: int, fmt: str = "html", _role: str = Depends(require_role("viewer"))):
+    from config import OUTPUT_DIR
+    path = Path(OUTPUT_DIR) / f"scan_{scan_id}"
     files = {"pdf": "report.pdf", "json": "findings.json", "csv": "findings.csv",
-             "html": "dashboard.html", "attacker": "attacker_perspective.txt"}
+             "sarif": "findings.sarif", "html": "dashboard.html", "attacker": "attacker_perspective.txt"}
     f = path / files.get(fmt, "dashboard.html")
     if f.exists():
         return FileResponse(str(f))
@@ -179,10 +210,12 @@ def _finding_dict(f) -> dict:
         "port": f.port, "url": f.url, "cve_ids": f.cve_ids or [],
         "cvss_score": f.cvss_score, "epss_score": f.epss_score,
         "description": f.description or "", "remediation": f.remediation or "",
-        "confidence_score": f.confidence_score, "triage_status": f.triage_status,
+        "confidence_score": f.confidence_score, "correlated_confidence": f.correlated_confidence,
+        "triage_status": f.triage_status,
         "is_suppressed": f.is_suppressed, "exploit_available": f.exploit_available,
         "exploit_links": f.exploit_links or [], "in_cisa_kev": f.in_cisa_kev,
         "metasploit_module": f.metasploit_module, "mitre_tactics": f.mitre_tactics or [],
+        "evidence_bundle": f.evidence_bundle,
     }
 
 

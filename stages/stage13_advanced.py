@@ -49,7 +49,7 @@ async def _subdomain_takeover(host, scan_id, jm, session):
         "Heroku":               "No such app",
         "Shopify":              "Sorry, this shop is currently unavailable",
         "Fastly":               "Fastly error: unknown domain",
-        "AWS Elastic Beanstalk":"404 Not Found",
+        "AWS S3/Beanstalk":     "NoSuchBucket",
         "Azure":                "404 Web Site not found",
         "Zendesk":              "Help Center Closed",
         "Ghost":                "The thing you were looking for is no longer here",
@@ -96,12 +96,14 @@ async def _subdomain_takeover(host, scan_id, jm, session):
 
     # Also run nuclei takeover templates
     if tool_available("nuclei") and subdomains:
-        targets_file = "/tmp/takeover_targets.txt"
-        Path(targets_file).write_text("".join(subdomains[:30]))
-        r = await run_async(
-            ["nuclei", "-l", targets_file, "-t", "takeovers/", "-j", "-silent"],
-            timeout=120
-        )
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            targets_file = Path(td) / "takeover_targets.txt"
+            targets_file.write_text("\n".join(subdomains[:30]))
+            r = await run_async(
+                ["nuclei", "-l", str(targets_file), "-t", "takeovers/", "-j", "-silent"],
+                timeout=120
+            )
         import json
         for line in r.stdout.splitlines():
             try:

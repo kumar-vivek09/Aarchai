@@ -13,13 +13,24 @@ engine = create_engine(DB_URL, echo=False, pool_pre_ping=True, future=True)
 class Base(DeclarativeBase):
     pass
 
+class Organization(Base):
+    __tablename__ = "organizations"
+    id          = Column(Integer, primary_key=True)
+    name        = Column(String(256), nullable=False, unique=True)
+    description = Column(Text, nullable=True)
+    created_at  = Column(DateTime, default=datetime.utcnow)
+    targets     = relationship("Target", back_populates="organization")
+
+
 class Target(Base):
     __tablename__ = "targets"
     id          = Column(Integer, primary_key=True)
+    org_id      = Column(Integer, ForeignKey("organizations.id"), nullable=True)
     input       = Column(String(512), nullable=False)
     target_type = Column(String(32))
     scope_config = Column(JSON, nullable=True)   # includes/excludes
     created_at  = Column(DateTime, default=datetime.utcnow)
+    organization = relationship("Organization", back_populates="targets")
     scans       = relationship("Scan", back_populates="target")
 
 class Scan(Base):
@@ -48,6 +59,7 @@ class Asset(Base):
     banner      = Column(Text, nullable=True)
     screenshot_path = Column(String(512), nullable=True)   # NEW
     tech_stack  = Column(JSON, default=list)               # NEW
+    criticality = Column(String(32), default="production") # crown_jewel|production|staging|dev
     source_tool = Column(String(64))
     created_at  = Column(DateTime, default=datetime.utcnow)
     scan        = relationship("Scan", back_populates="assets")
@@ -81,6 +93,7 @@ class Finding(Base):
     exploit_links    = Column(JSON, default=list)          # ExploitDB/GitHub links
     in_cisa_kev      = Column(Boolean, default=False)      # CISA Known Exploited
     metasploit_module = Column(String(256), nullable=True)
+    evidence_bundle  = Column(JSON, nullable=True)         # Sanitized PoC request/response + curl
     created_at       = Column(DateTime, default=datetime.utcnow)
     scan             = relationship("Scan", back_populates="findings")
 

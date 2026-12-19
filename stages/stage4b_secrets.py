@@ -82,6 +82,20 @@ async def _check_exposed_files(
     return findings
 
 
+def _is_soft_404_or_invalid(path: str, body: str, content_type: str) -> bool:
+    """Filter out soft-404 HTML error pages and non-matching sensitive file responses."""
+    body_low = body.lstrip()[:500].lower()
+    is_html = "text/html" in content_type.lower() or body_low.startswith(("<!doctype html", "<html"))
+    if path.startswith("/.git/HEAD"):
+        return "ref:" not in body and not all(c in "0123456789abcdef\n\r" for c in body.strip()[:40].lower())
+    if path.startswith("/.git/config"):
+        return "[core]" not in body_low
+    if path.endswith((".env", ".env.local", ".env.production", ".sql", ".zip", ".yml", ".yaml", ".json", "id_rsa", "id_rsa.pub", ".htpasswd")):
+        if is_html:
+            return True
+    return False
+
+
 async def _check_path(sess, host, path, scan_id):
     import aiohttp
     for scheme in ("https", "http"):
@@ -91,6 +105,9 @@ async def _check_path(sess, host, path, scan_id):
                                 allow_redirects=False, ssl=False) as resp:
                 if resp.status in (200, 206):
                     body = await resp.text(errors="replace")
+                    ctype = resp.headers.get("Content-Type", "")
+                    if _is_soft_404_or_invalid(path, body, ctype):
+                        continue
                     sev, ftype = _classify_exposed_file(path, body)
                     return NormalizedFinding(
                         scan_id=scan_id, tool="aarchai-scanner",
@@ -98,7 +115,7 @@ async def _check_path(sess, host, path, scan_id):
                         title=f"Exposed file: {path}",
                         severity=sev,
                         host=host, url=url,
-                        description=f"HTTP {resp.status} at {url}Content preview:{body[:500]}",
+                        description=f"HTTP {resp.status} at {url}\nContent preview:\n{body[:500]}",
                         remediation=f"Block access to {path} via web server config. Restrict file permissions.",
                         raw_output=body[:2000],
                         fingerprint_hash=make_hash("exposed_file", host, path),
@@ -135,6 +152,7 @@ async def _run_gitleaks(host, scan_id, jm, auth=None):
 
     # Try to clone the exposed git repo
     git_url = f"http://{host}/.git"
+    findings = []
     with tempfile.TemporaryDirectory() as td:
         clone_r = await run_async(
             ["git", "clone", f"http://{host}/", td + "/repo", "--depth=1"],
@@ -143,35 +161,35 @@ async def _run_gitleaks(host, scan_id, jm, auth=None):
         if not clone_r.success:
             return []
 
-        r = await run_async(
+        report_path = Path(td) / "gitleaks.json"
+        await run_async(
             ["gitleaks", "detect", "--source", td + "/repo",
-             "--report-format", "json", "--report-path", "/tmp/gitleaks.json",
+             "--report-format", "json", "--report-path", str(report_path),
              "--no-banner"],
             timeout=90
         )
 
-    findings = []
-    if Path("/tmp/gitleaks.json").exists():
-        try:
-            leaks = json.loads(Path("/tmp/gitleaks.json").read_text())
-            for leak in leaks:
-                findings.append(NormalizedFinding(
-                    scan_id=scan_id, tool="gitleaks",
-                    finding_type="secret_in_git",
-                    title=f"Secret in Git: {leak.get('Description','secret')} in {leak.get('File','')}",
-                    severity=Severity.critical,
-                    host=host,
-                    description=f"Rule: {leak.get('RuleID','')}\n" +
-                                f"File: {leak.get('File','')}\n" +
-                                f"Line: {leak.get('StartLine','')}\n" +
-                                f"Match: {str(leak.get('Match',''))[:200]}",
-                    remediation="Remove the secret from git history using git-filter-repo. Rotate the exposed credentials immediately.",
-                    raw_output=str(leak)[:2000],
-                    fingerprint_hash=make_hash("gitleaks", host, leak.get("File",""), leak.get("RuleID","")),
-                ))
-                jm.log_finding("critical", findings[-1].title)
-        except Exception:
-            pass
+        if report_path.exists():
+            try:
+                leaks = json.loads(report_path.read_text())
+                for leak in leaks:
+                    findings.append(NormalizedFinding(
+                        scan_id=scan_id, tool="gitleaks",
+                        finding_type="secret_in_git",
+                        title=f"Secret in Git: {leak.get('Description','secret')} in {leak.get('File','')}",
+                        severity=Severity.critical,
+                        host=host,
+                        description=f"Rule: {leak.get('RuleID','')}\n" +
+                                    f"File: {leak.get('File','')}\n" +
+                                    f"Line: {leak.get('StartLine','')}\n" +
+                                    f"Match: {str(leak.get('Match',''))[:200]}",
+                        remediation="Remove the secret from git history using git-filter-repo. Rotate the exposed credentials immediately.",
+                        raw_output=str(leak)[:2000],
+                        fingerprint_hash=make_hash("gitleaks", host, leak.get("File",""), leak.get("RuleID","")),
+                    ))
+                    jm.log_finding("critical", findings[-1].title)
+            except Exception:
+                pass
     jm.log_ok(f"gitleaks: {len(findings)} secrets found")
     return findings
 

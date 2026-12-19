@@ -115,16 +115,17 @@ async def _fierce(host, scan_id, jm):
 
 async def _port_scan(host, scan_id, jm, fast, out_dir):
     jm.log_info("nmap →")
-    nmap_out = f"/tmp/nmap_{host.replace('.','_').replace('/','_')}.xml"
-    cmd = (["nmap", "-F", "-sV", "--open", "-oX", nmap_out, host] if fast else
-           ["nmap", "-sV", "-sC", "--open", "-p-", "--min-rate", "2000", "-oX", nmap_out, host])
-    r = await run_async(cmd, timeout=300)
     findings, assets = [], []
-    if Path(nmap_out).exists():
-        from normalizer.parsers.nmap_parser import parse_nmap_xml
-        f, a = parse_nmap_xml(nmap_out, scan_id)
-        findings.extend(f); assets.extend(a)
-        jm.log_ok(f"nmap: {len(a)} ports, {len(f)} findings")
+    with tempfile.TemporaryDirectory() as td:
+        nmap_out = str(Path(td) / f"nmap_{host.replace('.','_').replace('/','_')}.xml")
+        cmd = (["nmap", "-F", "-sV", "--open", "-oX", nmap_out, host] if fast else
+               ["nmap", "-sV", "-sC", "--open", "-p-", "--min-rate", "2000", "-oX", nmap_out, host])
+        await run_async(cmd, timeout=300)
+        if Path(nmap_out).exists():
+            from normalizer.parsers.nmap_parser import parse_nmap_xml
+            f, a = parse_nmap_xml(nmap_out, scan_id)
+            findings.extend(f); assets.extend(a)
+            jm.log_ok(f"nmap: {len(a)} ports, {len(f)} findings")
     return findings, assets
 
 

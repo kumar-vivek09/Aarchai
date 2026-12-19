@@ -158,6 +158,14 @@ def run(target, scan_id, session, jm, fast=False, out_dir=None, auth=None, scope
     except Exception as e:
         jm.log_warn(f"Threat model generation failed: {e}")
 
+    # 7. Choke-Point Remediation Optimizer
+    jm.log_info("Computing choke-point remediation plan...")
+    try:
+        from utils.choke_points import compute_choke_points
+        choke = compute_choke_points(db_findings, db_assets, target_label=target.value, out_dir=out_dir)
+        jm.log_ok(choke.get("summary", "Choke-point plan generated"))
+    except Exception as e:
+        jm.log_warn(f"Choke-point optimization failed: {e}")
 
     jm.log_ok("Correlation Engine completed successfully.")
     

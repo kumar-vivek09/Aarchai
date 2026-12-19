@@ -84,8 +84,11 @@ def generate_stride_model(findings, assets, target, scan_id, out_dir: Path = Non
     additional_threats = []
     for tech in set(tech_found):
         for threat_desc in TECH_THREATS.get(tech, []):
-            stride_category = threat_desc.split(" via")[0].split(" ")[0]
-            if stride_category in stride_map:
+            stride_category = next(
+                (cat for cat in STRIDE if threat_desc.startswith(cat)),
+                None,
+            )
+            if stride_category:
                 additional_threats.append({"tech": tech, "threat": threat_desc, "stride": stride_category})
 
     result = {

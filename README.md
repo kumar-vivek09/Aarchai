@@ -181,9 +181,15 @@ menu.py / aarchai.py (CLI)
 ## 📋 CLI Reference
 
 ```bash
-python3 aarchai.py scan --target example.com
-python3 aarchai.py scan --target 192.168.1.0/24 --stages 11,12
-python3 aarchai.py scan --target example.com --exclude internal.example.com --fast
+python3 aarchai.py doctor
+python3 aarchai.py scan --target example.com --org AcmeCorp --profile standard --verify
+python3 aarchai.py scan --target example.com --fail-on high --policy policy_example.json
+python3 aarchai.py scan --target 192.168.1.0/24 --stages 11,12,15
+python3 aarchai.py scan --target example.com --resume 1
+python3 aarchai.py reverify --scan-id 1 --finding-id 42
+python3 aarchai.py ask --scan-id 1 -q "Which fixes break the most attack paths?"
+python3 aarchai.py policy-check --scan-id 1 --policy policy_example.json
+python3 aarchai.py prune --days 30 --dry-run
 python3 aarchai.py compliance  --scan-id 1 --framework owasp
 python3 aarchai.py exploit-chain --scan-id 1
 python3 aarchai.py threat-model  --scan-id 1
@@ -192,6 +198,7 @@ python3 aarchai.py suppress --tool nikto --reason "too noisy"
 python3 aarchai.py db       # run alembic migrations
 python3 aarchai.py list     # list recent scans
 python3 aarchai.py web      # start web UI
+docker compose up --build   # full Postgres + Redis + Web + Celery stack
 ```
 
 ---

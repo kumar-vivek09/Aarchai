@@ -30,3 +30,22 @@ TOOL_TIMEOUT = int(os.getenv("TOOL_TIMEOUT", "300"))
 OUTPUT_DIR   = os.getenv("OUTPUT_DIR", "./reports")
 BASE_DIR     = Path(__file__).parent
 TEMPLATES_DIR = BASE_DIR / "templates"
+
+# Web UI Auth & RBAC (opt-in via AARCHAI_WEB_AUTH_ENABLED=true)
+WEB_AUTH_ENABLED  = os.getenv("AARCHAI_WEB_AUTH_ENABLED", "false").lower() in ("1", "true", "yes")
+WEB_AUTH_SECRET   = os.getenv("AARCHAI_WEB_AUTH_SECRET", "aarchai-dev-secret-change-me")
+WEB_ADMIN_TOKEN   = os.getenv("AARCHAI_ADMIN_TOKEN", "")
+WEB_ANALYST_TOKEN = os.getenv("AARCHAI_ANALYST_TOKEN", "")
+WEB_VIEWER_TOKEN  = os.getenv("AARCHAI_VIEWER_TOKEN", "")
+
+# Notifications & Issue Trackers
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
+TEAMS_WEBHOOK_URL   = os.getenv("TEAMS_WEBHOOK_URL", "")
+GENERIC_WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
+ALERT_MIN_SEVERITY  = os.getenv("ALERT_MIN_SEVERITY", "high").lower()
+JIRA_URL            = os.getenv("JIRA_URL", "")
+JIRA_USER           = os.getenv("JIRA_USER", "")
+JIRA_TOKEN          = os.getenv("JIRA_TOKEN", "")
+JIRA_PROJECT        = os.getenv("JIRA_PROJECT", "")
+GITHUB_TOKEN        = os.getenv("GITHUB_TOKEN", "")
+GITHUB_REPO         = os.getenv("GITHUB_REPO", "")

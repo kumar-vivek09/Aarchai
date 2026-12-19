@@ -1,6 +1,7 @@
 """Stage 3 — Web Surface Mapping: crawl, fingerprint, directory enum."""
 from __future__ import annotations
 import json
+import tempfile
 import concurrent.futures
 from pathlib import Path
 from normalizer.schema import NormalizedFinding, Severity
@@ -96,16 +97,18 @@ def _run_whatweb(urls, host, scan_id, jm):
     findings = []
     if not tool_available("whatweb"):
         return findings
-    for url in urls[:3]:
-        r = run_tool(["whatweb", "--log-json=/tmp/whatweb.json", url], timeout=60)
-        ww_json = Path("/tmp/whatweb.json")
-        if ww_json.exists():
-            from normalizer.parsers.whatweb_parser import parse_whatweb
-            try:
-                data = json.loads(ww_json.read_text() or "[]")
-                findings.extend(parse_whatweb(data, host, scan_id))
-            except Exception:
-                pass
+    with tempfile.TemporaryDirectory() as td:
+        ww_json = Path(td) / "whatweb.json"
+        for url in urls[:3]:
+            ww_json.unlink(missing_ok=True)
+            run_tool(["whatweb", f"--log-json={ww_json}", url], timeout=60)
+            if ww_json.exists():
+                from normalizer.parsers.whatweb_parser import parse_whatweb
+                try:
+                    data = json.loads(ww_json.read_text() or "[]")
+                    findings.extend(parse_whatweb(data, host, scan_id))
+                except Exception:
+                    pass
     jm.log_ok(f"whatweb: {len(findings)} tech fingerprints")
     return findings
 
@@ -114,29 +117,30 @@ def _run_wafw00f(urls, host, scan_id, jm):
     findings = []
     if not tool_available("wafw00f"):
         return findings
-    for url in urls[:1]:
-        r = run_tool(["wafw00f", url, "-o", "/tmp/waf.json", "-f", "json"], timeout=60)
-        waf_json = Path("/tmp/waf.json")
-        if waf_json.exists():
-            try:
-                data = json.loads(waf_json.read_text())
-                for item in (data if isinstance(data, list) else [data]):
-                    waf_name = item.get("firewall") or item.get("detected") or ""
-                    if waf_name and waf_name.lower() not in ("none", ""):
-                        from normalizer.schema import NormalizedFinding, Severity
-                        from normalizer.dedup import make_hash
-                        findings.append(NormalizedFinding(
-                            scan_id=scan_id, tool="wafw00f",
-                            finding_type="waf_detected",
-                            title=f"WAF Detected: {waf_name}",
-                            severity=Severity.info,
-                            host=host,
-                            description=f"A Web Application Firewall ({waf_name}) was detected in front of {url}.",
-                            raw_output=str(data),
-                            fingerprint_hash=make_hash("wafw00f", host, waf_name),
-                        ))
-            except Exception:
-                pass
+    with tempfile.TemporaryDirectory() as td:
+        waf_json = Path(td) / "waf.json"
+        for url in urls[:1]:
+            run_tool(["wafw00f", url, "-o", str(waf_json), "-f", "json"], timeout=60)
+            if waf_json.exists():
+                try:
+                    data = json.loads(waf_json.read_text())
+                    for item in (data if isinstance(data, list) else [data]):
+                        waf_name = item.get("firewall") or item.get("detected") or ""
+                        if waf_name and waf_name.lower() not in ("none", ""):
+                            from normalizer.schema import NormalizedFinding, Severity
+                            from normalizer.dedup import make_hash
+                            findings.append(NormalizedFinding(
+                                scan_id=scan_id, tool="wafw00f",
+                                finding_type="waf_detected",
+                                title=f"WAF Detected: {waf_name}",
+                                severity=Severity.info,
+                                host=host,
+                                description=f"A Web Application Firewall ({waf_name}) was detected in front of {url}.",
+                                raw_output=str(data),
+                                fingerprint_hash=make_hash("wafw00f", host, waf_name),
+                            ))
+                except Exception:
+                    pass
     jm.log_ok(f"wafw00f: {len(findings)} WAF results")
     return findings
 
@@ -148,15 +152,16 @@ def _run_gobuster_dir(url, host, scan_id, jm):
         wordlist = "/usr/share/wordlists/dirb/common.txt"
     if not Path(wordlist).exists():
         return findings
-    r = run_tool(
-        ["gobuster", "dir", "-u", url, "-w", wordlist, "-q",
-         "--no-error", "-o", "/tmp/gobuster_dir.txt"],
-        timeout=300
-    )
-    from normalizer.parsers.gobuster_parser import parse_gobuster_dir
-    findings = parse_gobuster_dir(r.stdout + Path("/tmp/gobuster_dir.txt").read_text()
-                                  if Path("/tmp/gobuster_dir.txt").exists() else r.stdout,
-                                  host, scan_id)
+    with tempfile.TemporaryDirectory() as td:
+        gb_out = Path(td) / "gobuster_dir.txt"
+        r = run_tool(
+            ["gobuster", "dir", "-u", url, "-w", wordlist, "-q",
+             "--no-error", "-o", str(gb_out)],
+            timeout=300
+        )
+        from normalizer.parsers.gobuster_parser import parse_gobuster_dir
+        raw = r.stdout + (gb_out.read_text() if gb_out.exists() else "")
+        findings = parse_gobuster_dir(raw, host, scan_id)
     jm.log_ok(f"gobuster dir: {len(findings)} paths found")
     return findings
 
@@ -166,27 +171,29 @@ def _run_nikto(url, host, scan_id, jm, fast):
     if not tool_available("nikto"):
         return findings
     max_time = "60" if fast else "180"
-    r = run_tool(["nikto", "-host", url, "-maxtime", max_time, "-Format", "json",
-                  "-output", "/tmp/nikto.json", "-nointeractive"], timeout=200)
-    if Path("/tmp/nikto.json").exists():
-        try:
-            data = json.loads(Path("/tmp/nikto.json").read_text())
-            from normalizer.schema import NormalizedFinding, Severity
-            from normalizer.dedup import make_hash
-            for vuln in data.get("vulnerabilities", []):
-                sev = "medium" if "OSVDB" in str(vuln) else "info"
-                findings.append(NormalizedFinding(
-                    scan_id=scan_id, tool="nikto",
-                    finding_type="web_vulnerability",
-                    title=vuln.get("msg", "Nikto finding")[:200],
-                    severity=Severity(sev),
-                    host=host, url=url,
-                    description=vuln.get("msg", ""),
-                    references=[vuln.get("references", "")],
-                    raw_output=str(vuln),
-                    fingerprint_hash=make_hash("nikto", host, vuln.get("id", vuln.get("msg","")[:50])),
-                ))
-        except Exception:
-            pass
+    with tempfile.TemporaryDirectory() as td:
+        nikto_json = Path(td) / "nikto.json"
+        run_tool(["nikto", "-host", url, "-maxtime", max_time, "-Format", "json",
+                  "-output", str(nikto_json), "-nointeractive"], timeout=200)
+        if nikto_json.exists():
+            try:
+                data = json.loads(nikto_json.read_text())
+                from normalizer.schema import NormalizedFinding, Severity
+                from normalizer.dedup import make_hash
+                for vuln in data.get("vulnerabilities", []):
+                    sev = "medium" if "OSVDB" in str(vuln) else "info"
+                    findings.append(NormalizedFinding(
+                        scan_id=scan_id, tool="nikto",
+                        finding_type="web_vulnerability",
+                        title=vuln.get("msg", "Nikto finding")[:200],
+                        severity=Severity(sev),
+                        host=host, url=url,
+                        description=vuln.get("msg", ""),
+                        references=[vuln.get("references", "")],
+                        raw_output=str(vuln),
+                        fingerprint_hash=make_hash("nikto", host, vuln.get("id", vuln.get("msg","")[:50])),
+                    ))
+            except Exception:
+                pass
     jm.log_ok(f"nikto: {len(findings)} findings")
     return findings

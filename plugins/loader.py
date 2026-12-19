@@ -15,7 +15,9 @@ _registry: dict[str, list] = {
 
 def load_plugins():
     """Scan plugins/ directory and register all valid plugins."""
-    for py_file in PLUGINS_DIR.glob("*.py"):
+    for lst in _registry.values():
+        lst.clear()
+    for py_file in sorted(PLUGINS_DIR.glob("*.py")):
         if py_file.name in ("__init__.py", "loader.py"):
             continue
         try:

@@ -86,10 +86,10 @@ def _run_nuclei(urls, host, scan_id, jm, fast, auth=None):
         min_sev = "high"
         tags    = "cve,rce"
 
-    # Write targets to temp file (better than stdin for large lists)
+    # Write targets to temp file (one URL per line)
     import tempfile
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tf:
-        tf.write("".join(urls))
+        tf.write("\n".join(urls))
         targets_file = tf.name
 
     cmd = [
@@ -126,65 +126,73 @@ def _run_nuclei(urls, host, scan_id, jm, fast, auth=None):
 
 
 def _run_ssl_audit(host, scan_id, jm):
+    import tempfile
     findings = []
-    jm.log_info("Running: sslscan")
-    r = run_tool(["sslscan", "--xml=/tmp/sslscan.xml", f"{host}:443"], timeout=90)
-    if Path("/tmp/sslscan.xml").exists():
-        from normalizer.parsers.sslscan_parser import parse_sslscan
-        findings.extend(parse_sslscan("/tmp/sslscan.xml", host, scan_id))
+    with tempfile.TemporaryDirectory() as td:
+        ssl_xml = Path(td) / "sslscan.xml"
+        testssl_json = Path(td) / "testssl.json"
 
-    jm.log_info("Running: testssl.sh")
-    r = run_tool(
-        ["testssl.sh", "--jsonfile=/tmp/testssl.json", "--severity", "LOW", "--quiet", host],
-        timeout=180
-    )
-    if Path("/tmp/testssl.json").exists():
-        try:
-            data = json.loads(Path("/tmp/testssl.json").read_text())
-            sev_map = {"CRITICAL":"critical","HIGH":"high","MEDIUM":"medium","LOW":"low","INFO":"info","OK":"info"}
-            for item in data:
-                sev = sev_map.get(item.get("severity","INFO"), "info")
-                if sev in ("critical","high","medium"):
-                    findings.append(NormalizedFinding(
-                        scan_id=scan_id, tool="testssl.sh",
-                        finding_type="ssl_issue",
-                        title=f"SSL: {item.get('id','')}: {item.get('finding','')}",
-                        severity=Severity(sev),
-                        host=host, port=443,
-                        description=item.get("finding",""),
-                        raw_output=str(item),
-                        fingerprint_hash=make_hash("testssl", host, item.get("id","")),
-                    ))
-        except Exception:
-            pass
+        jm.log_info("Running: sslscan")
+        run_tool(["sslscan", f"--xml={ssl_xml}", f"{host}:443"], timeout=90)
+        if ssl_xml.exists():
+            from normalizer.parsers.sslscan_parser import parse_sslscan
+            findings.extend(parse_sslscan(str(ssl_xml), host, scan_id))
+
+        jm.log_info("Running: testssl.sh")
+        run_tool(
+            ["testssl.sh", f"--jsonfile={testssl_json}", "--severity", "LOW", "--quiet", host],
+            timeout=180
+        )
+        if testssl_json.exists():
+            try:
+                data = json.loads(testssl_json.read_text())
+                sev_map = {"CRITICAL":"critical","HIGH":"high","MEDIUM":"medium","LOW":"low","INFO":"info","OK":"info"}
+                for item in data:
+                    sev = sev_map.get(item.get("severity","INFO"), "info")
+                    if sev in ("critical","high","medium"):
+                        findings.append(NormalizedFinding(
+                            scan_id=scan_id, tool="testssl.sh",
+                            finding_type="ssl_issue",
+                            title=f"SSL: {item.get('id','')}: {item.get('finding','')}",
+                            severity=Severity(sev),
+                            host=host, port=443,
+                            description=item.get("finding",""),
+                            raw_output=str(item),
+                            fingerprint_hash=make_hash("testssl", host, item.get("id","")),
+                        ))
+            except Exception:
+                pass
     jm.log_ok(f"SSL audit: {len(findings)} issues")
     return findings
 
 
 def _run_sqlmap(urls, host, scan_id, jm, auth=None):
+    import tempfile
     findings = []
     if not tool_available("sqlmap"):
         return findings
     jm.log_info("Running: sqlmap")
-    for url in urls[:2]:
-        cmd = ["sqlmap", "-u", url, "--batch", "--level=1", "--risk=1",
-               "--forms", "--output-dir=/tmp/sqlmap_out", "--quiet"]
-        if auth:
-            cmd += auth.sqlmap_flags()
-        r = run_tool(cmd, timeout=180)
-        if "is vulnerable" in r.stdout.lower() or "injection" in r.stdout.lower():
-            findings.append(NormalizedFinding(
-                scan_id=scan_id, tool="sqlmap",
-                finding_type="sql_injection",
-                title=f"SQL Injection at {url}",
-                severity=Severity.high,
-                host=host, url=url,
-                description="sqlmap confirmed SQL injection.",
-                remediation="Use parameterised queries / prepared statements.",
-                raw_output=r.stdout[:2000],
-                fingerprint_hash=make_hash("sqlmap", host, url),
-            ))
-            jm.log_finding("high", f"SQLi at {url}")
+    with tempfile.TemporaryDirectory() as td:
+        for url in urls[:2]:
+            cmd = ["sqlmap", "-u", url, "--batch", "--level=1", "--risk=1",
+                   "--forms", f"--output-dir={td}", "--quiet"]
+            if auth:
+                cmd += auth.sqlmap_flags()
+            r = run_tool(cmd, timeout=180)
+            out_low = r.stdout.lower()
+            if "is vulnerable" in out_low or "sqlmap identified the following injection point" in out_low:
+                findings.append(NormalizedFinding(
+                    scan_id=scan_id, tool="sqlmap",
+                    finding_type="sql_injection",
+                    title=f"SQL Injection at {url}",
+                    severity=Severity.high,
+                    host=host, url=url,
+                    description="sqlmap confirmed SQL injection.",
+                    remediation="Use parameterised queries / prepared statements.",
+                    raw_output=r.stdout[:2000],
+                    fingerprint_hash=make_hash("sqlmap", host, url),
+                ))
+                jm.log_finding("high", f"SQLi at {url}")
     return findings
 
 
@@ -201,30 +209,33 @@ def _is_wordpress(host, auth=None):
 
 
 def _run_wpscan(url, host, scan_id, jm):
+    import tempfile
     findings = []
     if not tool_available("wpscan"):
         return findings
     jm.log_info("Running: wpscan")
-    r = run_tool(
-        ["wpscan","--url",url,"--format","json","--no-banner","--output","/tmp/wpscan.json"],
-        timeout=240
-    )
-    if Path("/tmp/wpscan.json").exists():
-        try:
-            data = json.loads(Path("/tmp/wpscan.json").read_text())
-            for vuln in data.get("vulnerabilities",[]):
-                findings.append(NormalizedFinding(
-                    scan_id=scan_id, tool="wpscan",
-                    finding_type="wordpress_vulnerability",
-                    title=vuln.get("title","WordPress vulnerability"),
-                    severity=Severity.medium,
-                    host=host, url=url,
-                    cve_ids=vuln.get("references",{}).get("cve",[]),
-                    description=str(vuln),
-                    raw_output=str(vuln),
-                    fingerprint_hash=make_hash("wpscan", host, vuln.get("title","")),
-                ))
-        except Exception:
-            pass
+    with tempfile.TemporaryDirectory() as td:
+        wp_json = Path(td) / "wpscan.json"
+        run_tool(
+            ["wpscan","--url",url,"--format","json","--no-banner","--output", str(wp_json)],
+            timeout=240
+        )
+        if wp_json.exists():
+            try:
+                data = json.loads(wp_json.read_text())
+                for vuln in data.get("vulnerabilities",[]):
+                    findings.append(NormalizedFinding(
+                        scan_id=scan_id, tool="wpscan",
+                        finding_type="wordpress_vulnerability",
+                        title=vuln.get("title","WordPress vulnerability"),
+                        severity=Severity.medium,
+                        host=host, url=url,
+                        cve_ids=vuln.get("references",{}).get("cve",[]),
+                        description=str(vuln),
+                        raw_output=str(vuln),
+                        fingerprint_hash=make_hash("wpscan", host, vuln.get("title","")),
+                    ))
+            except Exception:
+                pass
     jm.log_ok(f"wpscan: {len(findings)} findings")
     return findings

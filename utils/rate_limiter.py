@@ -23,15 +23,17 @@ class RateLimiter:
         self._calls: list[float] = []
 
     def wait(self):
-        with self._lock:
-            now = time.monotonic()
-            # Remove calls outside the window
-            self._calls = [t for t in self._calls if now - t < self.window_seconds]
-            if len(self._calls) >= self.calls_per_window:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                # Remove calls outside the window
+                self._calls = [t for t in self._calls if now - t < self.window_seconds]
+                if len(self._calls) < self.calls_per_window:
+                    self._calls.append(now)
+                    return
                 sleep_for = self.window_seconds - (now - self._calls[0])
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
-            self._calls.append(time.monotonic())
+            if sleep_for > 0:
+                time.sleep(sleep_for)
 
 
 # Shared rate limiters for each API (free tier)

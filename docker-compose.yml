@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aarchai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aarchai}
+      POSTGRES_DB: ${POSTGRES_DB:-aarchai}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aarchai"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      AARCHAI_DB_URL: postgresql://aarchai:aarchai@postgres:5432/aarchai
+      AARCHAI_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./reports:/app/reports
+    command: sh -c "alembic upgrade head && python3 web/run.py"
+
+  worker:
+    build: .
+    env_file:
+      - .env
+    environment:
+      AARCHAI_DB_URL: postgresql://aarchai:aarchai@postgres:5432/aarchai
+      AARCHAI_REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./reports:/app/reports
+    command: celery -A core.queue.celery_app worker --loglevel=info
+
+volumes:
+  pgdata:

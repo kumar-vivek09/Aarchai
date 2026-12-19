@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 import json
+import tempfile
 from pathlib import Path
 from normalizer.schema import NormalizedFinding, Severity
 from normalizer.dedup import make_hash
@@ -17,14 +18,16 @@ async def _run_async(target, scan_id, session, jm, fast, out_dir, auth, ad_domai
     domain = ad_domain or host
     jm.log_stage("stage12_ad", f"AD/Kerberos scan: {host} | domain: {domain}")
 
-    tasks = [
-        asyncio.create_task(_ldap_enum(host, scan_id, jm, domain, auth)),
-        asyncio.create_task(_kerbrute(host, scan_id, jm, domain, fast)),
-        asyncio.create_task(_asrep_roasting(host, scan_id, jm, domain)),
-        asyncio.create_task(_smb_enum(host, scan_id, jm, auth)),
-        asyncio.create_task(_bloodhound_collect(host, scan_id, jm, domain, auth, out_dir)),
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    with tempfile.TemporaryDirectory() as td:
+        ad_tmp = Path(td)
+        tasks = [
+            asyncio.create_task(_ldap_enum(host, scan_id, jm, domain, auth)),
+            asyncio.create_task(_kerbrute(host, scan_id, jm, domain, fast, ad_tmp)),
+            asyncio.create_task(_asrep_roasting(host, scan_id, jm, domain, ad_tmp)),
+            asyncio.create_task(_smb_enum(host, scan_id, jm, auth)),
+            asyncio.create_task(_bloodhound_collect(host, scan_id, jm, domain, auth, out_dir)),
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
     findings, assets = [], []
     for r in results:
         if not isinstance(r, Exception):
@@ -67,10 +70,10 @@ async def _ldap_enum(host, scan_id, jm, domain, auth):
                             title=f"Anonymous LDAP enabled — {len(users)} AD users enumerated",
                             severity=Severity.critical,
                             host=host,
-                            description=f"LDAP anonymous bind allowed on {host}."
-                                        f"Enumerated {len(users)} users:" + "".join(users[:20]),
+                            description=f"LDAP anonymous bind allowed on {host}.\n"
+                                        f"Enumerated {len(users)} users:\n" + "\n".join(users[:20]),
                             remediation="Disable anonymous LDAP bind. Require authentication for all LDAP queries.",
-                            raw_output="".join(users),
+                            raw_output="\n".join(users),
                             fingerprint_hash=make_hash("ldap_anon", host, domain),
                         ))
                         for u in users[:50]:
@@ -79,7 +82,7 @@ async def _ldap_enum(host, scan_id, jm, domain, auth):
     return findings, assets
 
 
-async def _kerbrute(host, scan_id, jm, domain, fast):
+async def _kerbrute(host, scan_id, jm, domain, fast, ad_tmp: Path):
     """User enumeration via Kerberos pre-auth (no creds needed)."""
     jm.log_info("kerbrute user enum →")
     if not tool_available("kerbrute"):
@@ -91,15 +94,16 @@ async def _kerbrute(host, scan_id, jm, domain, fast):
     if not Path(wordlist).exists():
         return [], []
 
-    r = await run_async(
+    kb_out = ad_tmp / "kerbrute_out.txt"
+    await run_async(
         ["kerbrute", "userenum", "--dc", host, "-d", domain, wordlist,
-         "--output", "/tmp/kerbrute_out.txt"],
+         "--output", str(kb_out)],
         timeout=180 if not fast else 60
     )
     findings, assets = [], []
     valid_users = []
-    if Path("/tmp/kerbrute_out.txt").exists():
-        for line in Path("/tmp/kerbrute_out.txt").read_text().splitlines():
+    if kb_out.exists():
+        for line in kb_out.read_text().splitlines():
             if "VALID USERNAME" in line:
                 user = line.split(":")[-1].strip()
                 valid_users.append(user)
@@ -112,28 +116,32 @@ async def _kerbrute(host, scan_id, jm, domain, fast):
             title=f"Kerberos user enumeration: {len(valid_users)} valid AD user(s) found",
             severity=Severity.high,
             host=host,
-            description=f"Valid AD usernames discovered via Kerberos pre-auth:" + "".join(valid_users[:30]),
+            description=f"Valid AD usernames discovered via Kerberos pre-auth:\n" + "\n".join(valid_users[:30]),
             remediation="Implement Kerberos pre-auth requirements for all accounts. Monitor for Kerberos enum attempts.",
-            raw_output="".join(valid_users),
+            raw_output="\n".join(valid_users),
             fingerprint_hash=make_hash("kerbrute", host, domain, str(len(valid_users))),
         ))
         jm.log_finding("high", findings[-1].title)
     return findings, assets
 
 
-async def _asrep_roasting(host, scan_id, jm, domain):
+async def _asrep_roasting(host, scan_id, jm, domain, ad_tmp: Path):
     """AS-REP roasting — find accounts without pre-auth (Kerberoasting)."""
     jm.log_info("AS-REP roasting →")
     if not tool_available("GetNPUsers.py"):
         return [], []
-    r = await run_async(
+    kb_out = ad_tmp / "kerbrute_out.txt"
+    asrep_out = ad_tmp / "asrep_hashes.txt"
+    if not kb_out.exists():
+        return [], []
+    await run_async(
         ["GetNPUsers.py", f"{domain}/", "-dc-ip", host, "-no-pass", "-usersfile",
-         "/tmp/kerbrute_out.txt", "-format", "hashcat", "-outputfile", "/tmp/asrep_hashes.txt"],
+         str(kb_out), "-format", "hashcat", "-outputfile", str(asrep_out)],
         timeout=120
     )
     findings = []
-    if Path("/tmp/asrep_hashes.txt").exists():
-        hashes = Path("/tmp/asrep_hashes.txt").read_text().strip().splitlines()
+    if asrep_out.exists():
+        hashes = asrep_out.read_text().strip().splitlines()
         if hashes:
             findings.append(NormalizedFinding(
                 scan_id=scan_id, tool="impacket",
@@ -141,12 +149,12 @@ async def _asrep_roasting(host, scan_id, jm, domain):
                 title=f"AS-REP Roasting: {len(hashes)} crackable hash(es) captured",
                 severity=Severity.critical,
                 host=host,
-                description=f"Found {len(hashes)} account(s) with Kerberos pre-authentication disabled."
-                            f"Hashes can be cracked offline with hashcat:"
+                description=f"Found {len(hashes)} account(s) with Kerberos pre-authentication disabled.\n"
+                            f"Hashes can be cracked offline with hashcat:\n"
                             f"hashcat -m 18200 hashes.txt rockyou.txt",
                 remediation="Enable Kerberos pre-authentication for all accounts. "
                             "Immediately reset passwords of affected accounts.",
-                raw_output="".join(hashes[:5]),
+                raw_output="\n".join(hashes[:5]),
                 fingerprint_hash=make_hash("asrep", host, domain, str(len(hashes))),
             ))
             jm.log_finding("critical", findings[-1].title)
@@ -183,7 +191,7 @@ async def _smb_enum(host, scan_id, jm, auth):
     if r2.success:
         shares = [l.strip().split()[0] for l in r2.stdout.splitlines() if "Disk" in l or "IPC" in l]
         for share in shares:
-            assets.append({"type": "smb_share", "value": f"\\{host}\{share}", "source_tool": "smbclient"})
+            assets.append({"type": "smb_share", "value": f"\\\\{host}\\{share}", "source_tool": "smbclient"})
         if shares:
             findings.append(NormalizedFinding(
                 scan_id=scan_id, tool="smbclient",

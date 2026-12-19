@@ -24,12 +24,13 @@ def parse_target(raw: str) -> ParsedTarget:
         port = parsed.port
         return ParsedTarget(value=raw, type="url", host=host, port=port)
 
-    # CIDR
-    try:
-        net = ipaddress.ip_network(raw, strict=False)
-        return ParsedTarget(value=str(net), type="cidr", host=str(net.network_address), port=None)
-    except ValueError:
-        pass
+    # CIDR (must contain '/')
+    if "/" in raw:
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+            return ParsedTarget(value=str(net), type="cidr", host=str(net.network_address), port=None)
+        except ValueError:
+            pass
 
     # host:port
     if re.match(r"^.+:\d+$", raw):
